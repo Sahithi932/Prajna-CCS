@@ -1,5 +1,5 @@
 {
-  "app": "npx ts-node --prefer-ts-exts bin/security&audit_trail.ts",
+  "app": "node -r ts-node/register bin/security-audit-trail.ts",
   "watch": {
     "include": [
       "**"

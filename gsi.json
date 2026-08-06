@@ -1,0 +1,34 @@
+[
+  {
+    "IndexName": "TEMP-GSI1",
+    "KeySchema": [
+      {
+        "AttributeName": "GSI1PK",
+        "KeyType": "HASH"
+      },
+      {
+        "AttributeName": "GSI1SK",
+        "KeyType": "RANGE"
+      }
+    ],
+    "Projection": {
+      "ProjectionType": "ALL"
+    }
+  },
+  {
+    "IndexName": "TEMP-GSI2",
+    "KeySchema": [
+      {
+        "AttributeName": "GSI2PK",
+        "KeyType": "HASH"
+      },
+      {
+        "AttributeName": "GSI2SK",
+        "KeyType": "RANGE"
+      }
+    ],
+    "Projection": {
+      "ProjectionType": "ALL"
+    }
+  }
+]

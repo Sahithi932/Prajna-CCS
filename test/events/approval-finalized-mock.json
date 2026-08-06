@@ -1,0 +1,18 @@
+{
+  "version": "0",
+  "id": "e0a72671-b657-4b72-9799-a9a7a92fb471",
+  "detail-type": "ApprovalFinalized",
+  "source": "prajna.approval",
+  "account": "123456789012",
+  "time": "2026-07-21T10:05:00Z",
+  "region": "us-east-1",
+  "resources": [],
+  "detail": {
+    "requestId": "req-001",
+    "facultyId": "fac-101",
+    "status": "APPROVED",
+    "campus": "BENGALURU",
+    "department": "CSE"
+    // Note: actor object is missing as per frozen v1.0 M13 contract
+  }
+}

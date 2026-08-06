@@ -1,0 +1,20 @@
+{
+  "version": "0",
+  "id": "e0a72671-b657-4b72-9799-a9a7a92fb470",
+  "detail-type": "ApprovalStarted",
+  "source": "prajna.approval",
+  "account": "123456789012",
+  "time": "2026-07-21T10:00:00Z",
+  "region": "us-east-1",
+  "resources": [],
+  "detail": {
+    "requestId": "req-001",
+    "facultyId": "fac-101",
+    "status": "PENDING",
+    "actor": {
+      "userId": "user-404",
+      "role": "HOD",
+      "campus": "BENGALURU"
+    }
+  }
+}
