@@ -1,8 +1,16 @@
 *.js
 !jest.config.js
+!jest.integration.config.js
 *.d.ts
 node_modules
 
 # CDK asset staging directory
 .cdk.staging
 cdk.out
+
+# Test coverage reports — never commit generated reports
+coverage/
+
+# One-off scripts and scratch files — not part of the module
+generate-summary.js
+gsi.json

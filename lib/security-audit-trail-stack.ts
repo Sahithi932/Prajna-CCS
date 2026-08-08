@@ -7,6 +7,8 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaEventSources from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
+import * as sns from 'aws-cdk-lib/aws-sns';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 // dynamodb import removed — M28 no longer creates the table; consumed via SSM from M5 (Harini)
 import * as events from 'aws-cdk-lib/aws-events';
@@ -76,9 +78,10 @@ export class SecurityAuditTrailStack extends cdk.Stack {
     // Ingest is handled by the Archive Lambda (Section B) under Option A.
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // SECTION B — Compliance Archive (EventBridge → SQS → S3 WORM)
-    // Fate: undecided — retained while S3 archive population mechanism is TBD.
-    // See M28_Implementation_Plan_v3_NEW_ARCHITECTURE.md Part 4, item 3.
+    // SECTION B — Pipeline B: Business-Event Audit (EventBridge → SQS → S3 WORM + Prajna_Audit)
+    // Purpose: Captures semantic business events with actor context.
+    //          Authoritative for "who did what" — e.g. who approved, who submitted.
+    // HLD §9 clause: "DynamoDB streams for audit log" (business-event side).
     // ═══════════════════════════════════════════════════════════════════════════
 
     // B1. Archive DLQ
@@ -89,12 +92,18 @@ export class SecurityAuditTrailStack extends cdk.Stack {
       receiveMessageWaitTime: cdk.Duration.seconds(20),
     });
 
-    new cloudwatch.Alarm(this, 'ArchiveDLQAlarm', {
+    // P5.1: SNS topic — all three alarms route to this topic.
+    const alertTopic = new sns.Topic(this, 'SecurityAuditAlerts', {
+      topicName: ResourceNames.sns(config.stage, 'security-audit', 'alerts'),
+    });
+
+    const archiveDlqAlarm = new cloudwatch.Alarm(this, 'ArchiveDLQAlarm', {
       metric: archiveDlq.metricApproximateNumberOfMessagesVisible(),
       threshold: 1,
       evaluationPeriods: 1,
       alarmName: `${config.stage}-SecurityAuditTrail-ArchiveDLQ`,
     });
+    archiveDlqAlarm.addAlarmAction(new cwActions.SnsAction(alertTopic));
 
     // B2. Archive SQS queue
     const archiveQueue = new sqs.Queue(this, 'ArchiveQueue', {
@@ -209,10 +218,11 @@ export class SecurityAuditTrailStack extends cdk.Stack {
     });
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // SECTION A — CDC Streams Consumer (DynamoDB Streams → prajna-audit-log)
-    // Fate: undecided — retained while Pipeline B / forensic S3 scope is TBD.
-    // See M28_Implementation_Plan_v3_NEW_ARCHITECTURE.md Part 4, items 3 & 4.
-    // SSM lookups for the old audit-log table and stream ARNs are kept here.
+    // SECTION A — Pipeline A: Data-Change Forensics (DynamoDB Streams → forensic S3 + audit table)
+    // Purpose: Captures row-level before/after diffs for every table mutation.
+    //          Authoritative for "what changed" — e.g. which field was modified and by whom.
+    // HLD §9 clause: "Data change tracking" (stream-based forensics side).
+    // Both pipelines are live and intentional — they answer different questions.
     // ═══════════════════════════════════════════════════════════════════════════
 
     // SSM — DynamoDB stream ARNs (resolved by CDK at deploy time)
@@ -249,12 +259,13 @@ export class SecurityAuditTrailStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
-    new cloudwatch.Alarm(this, 'StreamDLQAlarm', {
+    const streamDlqAlarm = new cloudwatch.Alarm(this, 'StreamDLQAlarm', {
       metric: streamDlq.metricApproximateNumberOfMessagesVisible(),
       threshold: 1,
       evaluationPeriods: 1,
       alarmName: `${config.stage}-SecurityAuditTrail-StreamDLQ`,
     });
+    streamDlqAlarm.addAlarmAction(new cwActions.SnsAction(alertTopic));
 
     // Item #5 — CAMPUS#UNKNOWN alarm.
     // Fires when archive-handler writes an event with campus = 'UNKNOWN',
@@ -270,7 +281,7 @@ export class SecurityAuditTrailStack extends cdk.Stack {
       defaultValue: 0,
     });
 
-    new cloudwatch.Alarm(this, 'UnknownCampusAlarm', {
+    const unknownCampusAlarm = new cloudwatch.Alarm(this, 'UnknownCampusAlarm', {
       metric: unknownCampusFilter.metric({ statistic: 'Sum', period: cdk.Duration.minutes(5) }),
       threshold: 1,
       evaluationPeriods: 1,
@@ -280,6 +291,7 @@ export class SecurityAuditTrailStack extends cdk.Stack {
         'One or more audit events ingested with CAMPUS#UNKNOWN — ' +
         'upstream module is missing detail.actor.campus.',
     });
+    unknownCampusAlarm.addAlarmAction(new cwActions.SnsAction(alertTopic));
 
     // A3. Audit consumer Lambda
     const auditConsumer = new SharedLambda(this, 'AuditConsumer', {

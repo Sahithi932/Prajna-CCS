@@ -1,11 +1,14 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import * as AWSXRay from 'aws-xray-sdk-core';
 import { IAuditQueryRepository, QueryFilters, QueryResult } from './ports';
 
 /**
- * Matches the REAL, confirmed table schema (Prajna_Audit_Table_Schema_FINAL.md
- * §2-§4, cross-checked against the actual v4.2 implementation) — NOT the
- * `PrajnaAudit` type in AuditService-PrajnaAudit.ts, which was part of an
+ * Matches the confirmed table schema (documents/dynamodb_design.md — cross-checked
+ * against Harini's (M5) provisioned Prajna_Audit-${stage} table: PK=CAMPUS#<campus>,
+ * SK=TS#<EventTime>#<EventId>, GSI1=ACTOR#, GSI2=FACULTY# sparse).
+ *
+ * NOT the `PrajnaAudit` type in AuditService-PrajnaAudit.ts, which was part of an
  * earlier, since-superseded exploratory build (a standalone AuditIngest
  * Lambda that was replaced by archive-handler.ts's dual-write). That type
  * used lowercase `pk`/`sk`; the real table's actual attribute names are
@@ -50,7 +53,7 @@ export class DynamoDBQueryRepository implements IAuditQueryRepository {
           }
         : {}
     );
-    this.docClient = DynamoDBDocumentClient.from(client);
+    this.docClient = DynamoDBDocumentClient.from(AWSXRay.captureAWSv3Client(client) as DynamoDBClient);
     this.tableName = tableName;
   }
 

@@ -2,6 +2,11 @@ import { S3ArchiveRepository } from '../src/adapters/S3ArchiveRepository';
 
 const mockSend = jest.fn();
 
+jest.mock('aws-xray-sdk-core', () => ({
+  captureAWSv3Client: (client: any) => client,  // passthrough — no segment context in Jest
+  getSegment: jest.fn().mockReturnValue({ addAnnotation: jest.fn(), addSubsegment: jest.fn() }),
+}));
+
 jest.mock('@aws-sdk/client-s3', () => ({
   S3Client: jest.fn().mockImplementation(() => ({ send: (...args: any[]) => mockSend(...args) })),
   HeadObjectCommand: jest.fn((input) => ({ _type: 'HeadObjectCommand', ...input })),

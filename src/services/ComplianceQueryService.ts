@@ -19,7 +19,7 @@ export interface ComplianceQueryResponse {
 
 /**
  * Shapes a full PrajnaAudit record down to the response fields decided in
- * M28_Compliance_API_FINAL_SUMMARY.md §4 — never leaks rawDetail, detailHash,
+ * documents/M28_Compliance_Query_API_Consolidated.md §4 — never leaks rawDetail, detailHash,
  * stage, or raw PK/SK to the caller by default.
  */
 function toComplianceRecord(record: PrajnaAuditRecord): ComplianceRecord {
@@ -64,12 +64,14 @@ export class ComplianceQueryService {
     }
 
     // ── Fix 2: Buffer Fetch — decouple DynamoDB limit from client limit ───────
-    // If we pass the client's limit=10 to each campus, DynamoDB stops reading at
-    // 10 per partition. After sort, we return 10 results — but records 11-15 from
-    // Campus A (which are newer than anything in Campus B) are permanently lost.
-    // Solution: always fetch MAX_INTERNAL_FETCH from each campus, merge-sort all,
-    // then slice to the client's requested limit.
+    // Always fetch MAX_INTERNAL_FETCH from each campus, merge-sort all results,
+    // then slice to the client's requested limit. This prevents records from
+    // being silently dropped when a campus has more records than the client limit.
     const MAX_INTERNAL_FETCH = 50;
+
+    // Cap clientLimit at MAX_INTERNAL_FETCH so ADMIN cannot receive 3×50=150
+    // records by requesting limit=500. Single cap, enforced here (Bhanu §6.2).
+    const clientLimit = Math.min(filters.limit ?? MAX_INTERNAL_FETCH, MAX_INTERNAL_FETCH);
 
     // One Query per allowed campus (1 for PROVC, 1-N for IQAC CSV, 3 for ADMIN),
     // executed in parallel. Fan-out + merge is the only correct pattern here —
@@ -84,8 +86,8 @@ export class ComplianceQueryService {
         };
         return this.repo.queryByCampus(campus, campusFilters).then((res) => ({
           campus,
-          records: res.records,
-          nextCursor: res.cursor,
+          records: res.records,   // up to MAX_INTERNAL_FETCH, sorted newest-first
+          nextCursor: res.cursor, // DynamoDB LastEvaluatedKey after the full buffer
         }));
       })
     );
@@ -93,31 +95,66 @@ export class ComplianceQueryService {
     // Merge all buffered records and sort by receivedAt descending (most recent
     // first), matching the single-campus ScanIndexForward: false ordering so
     // multi-campus callers see consistent chronological ordering.
-    const allRecords = perCampusResults.flatMap((r) => r.records);
-    allRecords.sort((a, b) => (b.receivedAt ?? '').localeCompare(a.receivedAt ?? ''));
+    // Tag each record with its source campus so we can build per-campus cursors.
+    const tagged = perCampusResults.flatMap((r) =>
+      r.records.map((rec) => ({ rec, campus: r.campus }))
+    );
+    tagged.sort((a, b) => (b.rec.receivedAt ?? '').localeCompare(a.rec.receivedAt ?? ''));
 
-    // Apply the actual client-requested limit AFTER the global sort.
-    const clientLimit = filters.limit ?? MAX_INTERNAL_FETCH;
-    const limited = allRecords.slice(0, clientLimit);
+    // Slice to the client-requested limit AFTER the global sort.
+    const limitedTagged = tagged.slice(0, clientLimit);
 
-    // ── Build composite cursor for the next page ──────────────────────────────
-    // Only include campuses that returned a continuation token.
+    // ── Fix 1.1 — Cursor derived from last RETURNED record per campus ─────────
+    // Bug (Bhanu review §1.1): old code used perCampusResults[campus].nextCursor
+    // which is the DynamoDB LastEvaluatedKey AFTER fetching 50 records. With
+    // limit=10, records 11-50 were silently dropped — the next page resumed at
+    // record 51 instead of record 11.
+    //
+    // Fix: for each campus, find the last record that was included in the
+    // returned slice. Use its PK+SK as the DynamoDB ExclusiveStartKey so the
+    // next page resumes exactly where this page stopped.
+    //
+    // If a campus had records in the buffer but NONE made it into the returned
+    // slice (e.g. all 50 Bengaluru records were older than the 10 Vizag records),
+    // we preserve the DynamoDB nextCursor from the buffer fetch so we don't lose
+    // pages beyond our 50-record window.
+    const campusLastReturned: Record<string, PrajnaAuditRecord | undefined> = {};
+    for (const { rec, campus } of limitedTagged) {
+      campusLastReturned[campus] = rec; // last assignment = last returned record for that campus
+    }
+
     const nextCompositeCursor: Record<string, string> = {};
     let hasMore = false;
+
     for (const res of perCampusResults) {
-      if (res.nextCursor) {
+      const lastReturned = campusLastReturned[res.campus];
+
+      if (lastReturned) {
+        // Build a minimal DynamoDB ExclusiveStartKey from the last returned record.
+        // We always query the base table (PK + SK is sufficient — no GSI keys needed).
+        const exclusiveStartKey = { PK: lastReturned.PK, SK: lastReturned.SK };
+        nextCompositeCursor[res.campus] = Buffer.from(
+          JSON.stringify(exclusiveStartKey)
+        ).toString('base64');
+        hasMore = true;
+      } else if (res.nextCursor) {
+        // Campus had records but none made it into the returned slice AND
+        // DynamoDB has more pages beyond our 50-record buffer. Preserve that
+        // cursor so we don't permanently skip those deeper pages.
         nextCompositeCursor[res.campus] = res.nextCursor;
         hasMore = true;
       }
+      // If no lastReturned and no nextCursor: campus is exhausted, no cursor needed.
     }
+
     const cursor = hasMore
       ? Buffer.from(JSON.stringify(nextCompositeCursor)).toString('base64')
       : undefined;
 
     return {
-      records: limited.map(toComplianceRecord),
+      records: limitedTagged.map(({ rec }) => toComplianceRecord(rec)),
       cursor,
-      count: limited.length,
+      count: limitedTagged.length,
     };
   }
 }

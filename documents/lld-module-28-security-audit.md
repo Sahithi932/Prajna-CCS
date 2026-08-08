@@ -258,6 +258,22 @@ Step 7: Admin queries audit logs via /audit/logs
         → Returns paginated results
 ```
 
+#### Dual-Pipeline Architecture (Update 2026-07)
+
+The audit module operates two complementary, non-redundant pipelines:
+
+1. **Pipeline A (Data-Change Forensics / `audit-consumer`)**
+   - **Trigger:** DynamoDB Streams directly from faculty data tables.
+   - **Role:** Answers *"What changed?"* by capturing the exact row-level before/after diff (old image vs new image).
+   - **Storage:** Writes a `NormalizedAuditRecord` to the Prajna_Audit table and an immutable raw JSON stream to a 7-year WORM S3 bucket.
+
+2. **Pipeline B (Business-Event Audit / `archive-handler`)**
+   - **Trigger:** Structured `prajna.*` events placed on the M19 EventBridge Bus.
+   - **Role:** Answers *"Who did what?"* by capturing semantic business operations with full actor identity (who made the request, their role, and campus).
+   - **Storage:** Writes a `PrajnaAuditRecord` to the Prajna_Audit table and an immutable event JSON to a separate 7-year WORM S3 bucket.
+
+*Note: The `/compliance/audit` API currently queries the business-event (Pipeline B) records, as they contain the necessary actor and campus mappings for RBAC filtering.*
+
 #### Security Anomaly Detection Flow
 
 ```

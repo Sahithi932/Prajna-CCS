@@ -1,4 +1,5 @@
 import { S3Client, PutObjectCommand, HeadObjectCommand, ObjectLockMode } from '@aws-sdk/client-s3';
+import * as AWSXRay from 'aws-xray-sdk-core';
 import { IArchiveRepository } from './ports';
 
 const RETENTION_YEARS = 7;
@@ -16,7 +17,9 @@ export class S3ArchiveRepository implements IArchiveRepository {
       config.endpoint = process.env.AWS_ENDPOINT_URL;
       config.forcePathStyle = true;
     }
-    this.s3Client = new S3Client(config);
+    // P5.2: Wrap with captureAWSv3Client so S3 calls appear as downstream
+    // subsegments in X-Ray traces (not just the top-level Lambda invocation).
+    this.s3Client = AWSXRay.captureAWSv3Client(new S3Client(config)) as S3Client;
     this.bucketName = bucketName;
   }
 

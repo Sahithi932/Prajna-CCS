@@ -8,11 +8,18 @@ function createTemplate(): Template {
       stage: 'dev',
       region: 'ap-south-1',
       account: '123456789012',
+      // Skip esbuild during Jest — NodejsFunction tries to run esbuild at synth
+      // time which is unnecessary in unit tests (we only assert on CloudFormation
+      // template structure, not on the Lambda bundle). Real bundling happens in
+      // the CodeBuild buildspec. This is CDK's official mechanism for skipping
+      // asset bundling in tests.
+      'aws:cdk:bundling-stacks': [],
     },
   });
   const stack = new SecurityAuditTrailStack(app, 'TestStack');
   return Template.fromStack(stack);
 }
+
 
 describe('SecurityAuditTrailStack — Merged', () => {
   let template: Template;

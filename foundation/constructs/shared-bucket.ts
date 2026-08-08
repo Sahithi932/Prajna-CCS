@@ -25,6 +25,7 @@ export class SharedBucket extends Construct {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       objectLockEnabled: props.objectLockEnabled ?? false,
       objectLockDefaultRetention: props.objectLockDefaultRetention,
+      enforceSSL: true,
     });
   }
 }

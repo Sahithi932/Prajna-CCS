@@ -1,5 +1,6 @@
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBClient, ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
+import * as AWSXRay from 'aws-xray-sdk-core';
 
 export interface PrajnaAuditRecord {
   PK: string;
@@ -45,14 +46,36 @@ export class DynamoDBAuditRepository implements IPrajnaAuditRepository {
           }
         : {}
     );
-    this.docClient = DynamoDBDocumentClient.from(ddbClient);
+    // P5.2: Capture DynamoDB calls as X-Ray subsegments.
+    this.docClient = DynamoDBDocumentClient.from(AWSXRay.captureAWSv3Client(ddbClient) as DynamoDBClient);
     this.tableName = tableName;
   }
 
   async put(record: PrajnaAuditRecord): Promise<void> {
-    await this.docClient.send(new PutCommand({
-      TableName: this.tableName,
-      Item: record,
-    }));
+    try {
+      await this.docClient.send(new PutCommand({
+        TableName: this.tableName,
+        Item: record,
+        // HLD §7 immutability: once written, an audit record must never be overwritten.
+        // SQS guarantees at-least-once delivery — redeliveries of the same (PK, SK) pair
+        // hit this condition and are treated as success (idempotent duplicate).
+        ConditionExpression: 'attribute_not_exists(PK) AND attribute_not_exists(SK)',
+      }));
+    } catch (err) {
+      if (err instanceof ConditionalCheckFailedException) {
+        // Record already exists — this is a duplicate SQS delivery.
+        // Treat as success: the first write is the canonical immutable record.
+        // Do NOT rethrow — rethrowing would push every redelivery to the DLQ.
+        console.log(JSON.stringify({
+          level: 'INFO',
+          message: 'Duplicate audit record detected — skipping write (idempotent)',
+          PK: record.PK,
+          SK: record.SK,
+          eventId: record.eventId,
+        }));
+        return;
+      }
+      throw err;
+    }
   }
 }

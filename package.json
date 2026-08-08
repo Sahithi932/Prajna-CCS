@@ -1,10 +1,11 @@
 {
-  "name": "security&audit_trail",
+  "name": "prajna-security-audit-trail",
   "version": "0.1.0",
   "scripts": {
     "build": "tsc",
     "watch": "tsc -w",
     "test": "node node_modules/jest/bin/jest.js",
+    "test:coverage": "node node_modules/jest/bin/jest.js --coverage",
     "test:integration": "node node_modules/jest/bin/jest.js --config jest.integration.config.js",
     "cdk": "cdk"
   },
@@ -23,6 +24,7 @@
     "@aws-sdk/client-s3": "^3.1085.0",
     "@aws-sdk/lib-dynamodb": "^3.1085.0",
     "@aws-sdk/util-dynamodb": "^3.996.6",
+    "@prajna-platform/platform-foundation": "^1.0.0",
     "@types/aws-lambda": "^8.10.162",
     "aws-cdk-lib": "^2.252.0",
     "aws-xray-sdk-core": "^3.12.0",

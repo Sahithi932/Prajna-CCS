@@ -14,4 +14,8 @@ export class ResourceNames {
   static dynamodb(stage: string, module: string, resource: string): string {
     return `prajna-${stage}-${module}-${resource}`;
   }
+
+  static sns(stage: string, module: string, resource: string): string {
+    return `prajna-${stage}-${module}-${resource}`;
+  }
 }

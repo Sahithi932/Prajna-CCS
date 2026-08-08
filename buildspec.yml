@@ -1,0 +1,91 @@
+version: 0.2
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PRAJNA — Module 28 Security & Audit Trail
+# Buildspec for M2 (Chethan's CodePipeline / CodeBuild)
+#
+# Pipeline stages this buildspec covers:
+#   Source  → CodePipeline pulls from GitHub (prajna-cross-cutting repo)
+#   Build   → this file runs
+#   Staging → cdk deploy --context stage=staging  (manual approval gate in M2)
+#   Prod    → cdk deploy --context stage=prod     (manual approval gate in M2)
+#
+# Environment variables expected from CodeBuild (set in M2's CodeBuild project):
+#   STAGE           — target stage: dev | staging | prod
+#   AWS_ACCOUNT_ID  — target account (CodeBuild role must have cdk deploy perms)
+#   AWS_REGION      — e.g. ap-south-1
+#
+# IAM: the CodeBuild service role needs:
+#   - CloudFormation full access (or scoped CDK deploy permissions)
+#   - S3 access for CDK asset bucket
+#   - SSM read (cdk synth reads SSM for authorizer ARN at synth time)
+#   - ECR read (if NodejsFunction uses Docker bundling fallback)
+# ─────────────────────────────────────────────────────────────────────────────
+
+env:
+  variables:
+    NODE_ENV: "production"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 20
+    commands:
+      - echo "=== Installing dependencies ==="
+      - npm ci --prefer-offline
+      - echo "=== Installing AWS CDK CLI ==="
+      - npm install -g aws-cdk@2
+
+  pre_build:
+    commands:
+      - echo "=== Pre-build checks ==="
+      - echo "Stage     = ${STAGE}"
+      - echo "Account   = ${AWS_ACCOUNT_ID}"
+      - echo "Region    = ${AWS_REGION}"
+      - node --version
+      - cdk --version
+      # Fail fast if required env vars are missing
+      - test -n "${STAGE}"       || (echo "ERROR: STAGE is not set" && exit 1)
+      - test -n "${AWS_ACCOUNT_ID}" || (echo "ERROR: AWS_ACCOUNT_ID is not set" && exit 1)
+      - test -n "${AWS_REGION}"  || (echo "ERROR: AWS_REGION is not set" && exit 1)
+      - echo "=== Running type check ==="
+      - npx tsc --noEmit
+      - echo "=== Running unit tests ==="
+      - node node_modules/jest/bin/jest.js --ci --testPathPatterns="test/" --forceExit
+      - echo "=== Running test coverage check ==="
+      - node node_modules/jest/bin/jest.js --coverage --coverageThreshold='{"global":{"lines":80}}' --forceExit
+
+  build:
+    commands:
+      - echo "=== CDK Synth (${STAGE}) ==="
+      - cdk synth
+          --context stage=${STAGE}
+          --context account=${AWS_ACCOUNT_ID}
+          --context region=${AWS_REGION}
+          --app "npx ts-node --prefer-ts-exts bin/security-audit-trail.ts"
+      - echo "=== CDK Deploy (${STAGE}) ==="
+      - cdk deploy
+          --context stage=${STAGE}
+          --context account=${AWS_ACCOUNT_ID}
+          --context region=${AWS_REGION}
+          --app "npx ts-node --prefer-ts-exts bin/security-audit-trail.ts"
+          --require-approval never
+          --outputs-file cdk-outputs.json
+
+  post_build:
+    commands:
+      - echo "=== Deploy complete ==="
+      - echo "CDK outputs:"
+      - cat cdk-outputs.json || echo "(no outputs file)"
+      - echo "Build completed at $(date)"
+
+artifacts:
+  files:
+    - cdk-outputs.json
+    - "**/*.json"
+  base-directory: cdk.out
+  discard-paths: no
+
+cache:
+  paths:
+    - node_modules/**/*

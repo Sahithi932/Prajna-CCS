@@ -22,7 +22,7 @@ export function resetComplianceQueryService() {
   _service = undefined;
 }
 
-// Matches M13's documented error contract exactly (M28_Compliance_API_FINAL_SUMMARY.md §3, Blocker 6)
+// Matches M13's documented error contract exactly (see documents/M28_Compliance_Query_API_Consolidated.md)
 function errorResponse(statusCode: number, error: string, message: string, requestId: string): APIGatewayProxyResult {
   return {
     statusCode,
@@ -67,14 +67,26 @@ function parseFilters(qs: APIGatewayProxyEvent['queryStringParameters']): ParseR
   }
 
   // ── Limit validation ────────────────────────────────────────────────────────
+  // MAX_LIMIT is the single cap enforced at the handler layer (Bhanu §6.2).
+  // The service and repo both respect this — no silent clamping anywhere.
+  const MAX_LIMIT = 50;
   let limit: number | undefined;
   if (q.limit !== undefined && q.limit !== '') {
+    // Strict integer check: reject '10abc', '1.5', '-1' with a 400.
+    // parseInt('10abc') === 10 — that silent parse is the bug being fixed.
+    if (!/^\d+$/.test(q.limit)) {
+      return { ok: false, message: `Invalid 'limit'. Must be a positive integer (≥ 1, ≤ ${MAX_LIMIT}), got: "${q.limit}"` };
+    }
     const parsed = parseInt(q.limit, 10);
-    if (!Number.isFinite(parsed) || parsed < 1) {
-      return { ok: false, message: `Invalid 'limit'. Must be a positive integer (≥ 1), got: "${q.limit}"` };
+    if (parsed < 1) {
+      return { ok: false, message: `Invalid 'limit'. Must be ≥ 1, got: ${parsed}` };
+    }
+    if (parsed > MAX_LIMIT) {
+      return { ok: false, message: `'limit' exceeds maximum allowed value of ${MAX_LIMIT}. Got: ${parsed}` };
     }
     limit = parsed;
   }
+
 
   return {
     ok: true,

@@ -66,20 +66,26 @@ export const handler = async (event: { Records: SQSRecord[] }): Promise<SQSBatch
     let currentCampus = 'UNKNOWN';
     let currentActorId = 'SYSTEM';
 
+    // P5.3: X-Ray instrumentation is isolated from the audit record failure path.
+    // A missing segment context must never cause a real audit record to be lost.
     try {
-      const body = rec.body;
-      const evt = JSON.parse(body);
-
-      // Extract actor details for X-Ray + metrics
-      const actor = extractActorFromEvent(evt.detail);
-      currentCampus = actor.campus;
-      currentActorId = actor.userId;
-
       const segment = AWSXRay.getSegment();
       if (segment) {
         segment.addAnnotation('campus', currentCampus);
         segment.addAnnotation('actor', currentActorId);
       }
+    } catch {
+      // Instrumentation failure — log and continue. Never fail an audit record.
+    }
+
+    try {
+      const body = rec.body;
+      const evt = JSON.parse(body);
+
+      // Extract actor details for metrics (X-Ray annotated separately above with pre-parse defaults)
+      const actor = extractActorFromEvent(evt.detail);
+      currentCampus = actor.campus;
+      currentActorId = actor.userId;
 
       const id = evt.id || (evt.detail && evt.detail.id) || rec.messageId;
       const keyPrefix = partitionPath(evt);
@@ -89,7 +95,8 @@ export const handler = async (event: { Records: SQSRecord[] }): Promise<SQSBatch
       // Hexagonal architecture: delegate to the service layer
       await getAuditService().archiveEvent(key, payload);
 
-      // Option A: Write to DynamoDB authoritative table immediately after successful S3 archive
+      // Pipeline B: Write to DynamoDB authoritative table immediately after successful S3 archive.
+      // Authoritative for "who did what" — semantic business events with actor context.
       await getPrajnaAuditService().writeEvent(evt as PrajnaEventPayload);
 
       console.log(JSON.stringify({

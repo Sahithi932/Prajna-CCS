@@ -10,6 +10,7 @@ const notFoundError = Object.assign(new Error('Not Found'), {
 });
 
 jest.mock('aws-xray-sdk-core', () => ({
+  captureAWSv3Client: (client: any) => client,  // passthrough — no segment context in Jest
   getSegment: jest.fn().mockReturnValue({
     addAnnotation: jest.fn(),
   }),
