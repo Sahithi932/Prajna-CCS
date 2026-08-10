@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import * as cdk from 'aws-cdk-lib';
 import { SecurityAuditTrailStack } from '../lib/security-audit-trail-stack';
+import { EnvironmentLoader } from '@prajna-platform/platform-foundation';
 
 /**
  * CDK App entrypoint — multi-environment deployment.
@@ -25,9 +26,14 @@ import { SecurityAuditTrailStack } from '../lib/security-audit-trail-stack';
 
 const app = new cdk.App();
 
-const stage = app.node.tryGetContext('stage') || 'dev';
+// EnvironmentLoader reads CDK context (-c stage=dev) → env var (PRAJNA_STAGE) → dev default.
+const config = EnvironmentLoader.load(app);
+
 const region = app.node.tryGetContext('region') || process.env.CDK_DEFAULT_REGION || 'ap-south-1';
-const account = app.node.tryGetContext('account') || process.env.CDK_DEFAULT_ACCOUNT;
+const account =
+  config.deploymentTarget.account ||
+  app.node.tryGetContext('account') ||
+  process.env.CDK_DEFAULT_ACCOUNT;
 
 if (!account) {
   throw new Error(
@@ -38,32 +44,10 @@ if (!account) {
   );
 }
 
-// Dev environment
-if (stage === 'dev') {
-  new SecurityAuditTrailStack(app, 'SecurityAuditTrailStack-Dev', {
-    env: { account, region },
-    stackName: 'prajna-dev-security-audit-trail',
-    description: 'PRAJNA Security & Audit Trail — dev environment',
-    tags: { Environment: 'dev', Module: 'M28', Team: 'Security-Audit' },
-  });
-}
-
-// Staging environment
-if (stage === 'staging') {
-  new SecurityAuditTrailStack(app, 'SecurityAuditTrailStack-Staging', {
-    env: { account, region },
-    stackName: 'prajna-staging-security-audit-trail',
-    description: 'PRAJNA Security & Audit Trail — staging environment',
-    tags: { Environment: 'staging', Module: 'M28', Team: 'Security-Audit' },
-  });
-}
-
-// Production environment
-if (stage === 'prod') {
-  new SecurityAuditTrailStack(app, 'SecurityAuditTrailStack-Prod', {
-    env: { account, region },
-    stackName: 'prajna-prod-security-audit-trail',
-    description: 'PRAJNA Security & Audit Trail — production environment',
-    tags: { Environment: 'prod', Module: 'M28', Team: 'Security-Audit' },
-  });
-}
+// Stack name uses 'security' to match ModuleIdentifier.SECURITY
+new SecurityAuditTrailStack(app, `SecurityAuditTrailStack-${config.stage}`, {
+  env: { account, region },
+  stackName: `prajna-${config.stage}-security-trail`,
+  description: `PRAJNA Security & Audit Trail — ${config.stage} environment`,
+  tags: { Environment: config.stage, Module: 'M28', Team: 'Security-Audit' },
+});

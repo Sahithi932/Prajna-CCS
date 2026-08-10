@@ -29,6 +29,9 @@ describe('SecurityAuditTrailStack — Merged', () => {
   });
 
   // ─── SQS Queues ────────────────────────────────────────────────────────────
+  // Queue names now use 'security' (ModuleIdentifier.SECURITY) instead of
+  // 'security-audit', matching the platform-foundation naming convention:
+  //   prajna-{stage}-{module}-{identifier}
 
   test('creates exactly 3 SQS queues (stream-dlq, archive-queue, archive-dlq)', () => {
     template.resourceCountIs('AWS::SQS::Queue', 3);
@@ -36,21 +39,21 @@ describe('SecurityAuditTrailStack — Merged', () => {
 
   test('stream DLQ has 14-day retention', () => {
     template.hasResourceProperties('AWS::SQS::Queue', {
-      QueueName: 'prajna-dev-security-audit-stream-dlq',
+      QueueName: 'prajna-dev-security-stream-dlq',
       MessageRetentionPeriod: 1209600,
     });
   });
 
   test('archive DLQ has 14-day retention', () => {
     template.hasResourceProperties('AWS::SQS::Queue', {
-      QueueName: 'prajna-dev-security-audit-archive-dlq',
+      QueueName: 'prajna-dev-security-archive-dlq',
       MessageRetentionPeriod: 1209600,
     });
   });
 
   test('archive queue has 180s visibility timeout', () => {
     template.hasResourceProperties('AWS::SQS::Queue', {
-      QueueName: 'prajna-dev-security-audit-archive-queue',
+      QueueName: 'prajna-dev-security-archive-queue',
       VisibilityTimeout: 180,
     });
   });
@@ -63,7 +66,7 @@ describe('SecurityAuditTrailStack — Merged', () => {
 
   test('archive queue has long polling (20s)', () => {
     template.hasResourceProperties('AWS::SQS::Queue', {
-      QueueName: 'prajna-dev-security-audit-archive-queue',
+      QueueName: 'prajna-dev-security-archive-queue',
       ReceiveMessageWaitTimeSeconds: 20,
     });
   });
@@ -106,14 +109,19 @@ describe('SecurityAuditTrailStack — Merged', () => {
   });
 
   // ─── Lambda Functions ──────────────────────────────────────────────────────
+  // Function names now use 'security' (ModuleIdentifier.SECURITY):
+  //   prajna-dev-security-fn-{identifier}  (platform-foundation naming pattern)
 
-  test('creates exactly 3 Lambda functions (audit-consumer + archive-lambda + compliance-query)', () => {
-    template.resourceCountIs('AWS::Lambda::Function', 3);
+  // Platform's SharedBucket in dev config enables autoDeleteObjects=true, which
+  // causes CDK to create 1 internal auto-delete Lambda handler (shared across
+  // all buckets in the stack). So total = 3 app Lambdas + 1 CDK internal = 4.
+  test('creates exactly 4 Lambda functions (3 app handlers + 1 CDK auto-delete-objects)', () => {
+    template.resourceCountIs('AWS::Lambda::Function', 4);
   });
 
   test('compliance-query Lambda is configured correctly', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
-      FunctionName: 'prajna-dev-security-audit-compliance-query',
+      FunctionName: Match.stringLikeRegexp('prajna-dev-security.*compliance-query'),
       Runtime: 'nodejs20.x',
       Architectures: ['arm64'],
       Timeout: 29,
@@ -123,7 +131,7 @@ describe('SecurityAuditTrailStack — Merged', () => {
 
   test('compliance-query Lambda has AUDIT_TABLE_NAME env var', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
-      FunctionName: 'prajna-dev-security-audit-compliance-query',
+      FunctionName: Match.stringLikeRegexp('prajna-dev-security.*compliance-query'),
       Environment: Match.objectLike({
         Variables: Match.objectLike({
           AUDIT_TABLE_NAME: Match.anyValue(),
@@ -134,7 +142,7 @@ describe('SecurityAuditTrailStack — Merged', () => {
 
   test('audit consumer Lambda is configured correctly', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
-      FunctionName: 'prajna-dev-security-audit-audit-consumer',
+      FunctionName: Match.stringLikeRegexp('prajna-dev-security.*audit-consumer'),
       Runtime: 'nodejs20.x',
       Architectures: ['arm64'],
       Timeout: 30,
@@ -144,7 +152,7 @@ describe('SecurityAuditTrailStack — Merged', () => {
 
   test('audit consumer Lambda has FORENSIC_BUCKET_NAME env var', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
-      FunctionName: 'prajna-dev-security-audit-audit-consumer',
+      FunctionName: Match.stringLikeRegexp('prajna-dev-security.*audit-consumer'),
       Environment: Match.objectLike({
         Variables: Match.objectLike({
           FORENSIC_BUCKET_NAME: Match.anyValue(),
@@ -155,7 +163,7 @@ describe('SecurityAuditTrailStack — Merged', () => {
 
   test('archive Lambda has ARCHIVE_BUCKET, ARCHIVE_QUEUE_URL, and PRAJNA_AUDIT_TABLE_NAME env vars', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
-      FunctionName: 'prajna-dev-security-audit-archive-lambda',
+      FunctionName: Match.stringLikeRegexp('prajna-dev-security.*archive'),
       Environment: Match.objectLike({
         Variables: Match.objectLike({
           ARCHIVE_BUCKET: Match.anyValue(),
@@ -190,6 +198,8 @@ describe('SecurityAuditTrailStack — Merged', () => {
   });
 
   // ─── S3 Buckets ─────────────────────────────────────────────────────────────
+  // Bucket names now use 'security':
+  //   prajna-dev-security-s3-{identifier}  (platform-foundation naming pattern)
 
   test('creates exactly 2 S3 buckets (ArchiveBucket, ForensicBucket)', () => {
     template.resourceCountIs('AWS::S3::Bucket', 2);
@@ -197,18 +207,20 @@ describe('SecurityAuditTrailStack — Merged', () => {
 
   test('S3 buckets have versioning enabled', () => {
     template.hasResourceProperties('AWS::S3::Bucket', {
-      BucketName: 'prajna-dev-security-audit-archive-bucket',
+      BucketName: Match.stringLikeRegexp('prajna-dev-security.*archive-bucket'),
       VersioningConfiguration: { Status: 'Enabled' },
     });
     template.hasResourceProperties('AWS::S3::Bucket', {
-      BucketName: 'prajna-dev-security-audit-forensic-bucket',
+      BucketName: Match.stringLikeRegexp('prajna-dev-security.*forensic-bucket'),
       VersioningConfiguration: { Status: 'Enabled' },
     });
   });
 
   // ─── SSM Parameters ────────────────────────────────────────────────────────
+  // SSM paths are auto-generated by SharedParameter as /prajna/{stage}/{module}/{identifier}
+  // → /prajna/dev/security/compliance-query-fn-arn ✅ matches M4 contract
 
-  test('creates exactly 4 SSM parameters (removed prajna-audit-table-name — M5 owns that SSM path now)', () => {
+  test('creates exactly 4 SSM parameters', () => {
     template.resourceCountIs('AWS::SSM::Parameter', 4);
   });
 

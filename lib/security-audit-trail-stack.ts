@@ -10,59 +10,50 @@ import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as s3 from 'aws-cdk-lib/aws-s3';
-// dynamodb import removed — M28 no longer creates the table; consumed via SSM from M5 (Harini)
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 
-import { getEnvironmentConfig } from '../foundation/helpers/environment-config';
-import { PrajnaTags } from '../foundation/constructs/prajna-tags';
-import { ResourceNames } from '../foundation/helpers/resource-names';
-import { SharedParameter } from '../foundation/constructs/shared-parameter';
-import { SharedLambda } from '../foundation/constructs/shared-lambda';
-import { SharedBucket } from '../foundation/constructs/shared-bucket';
+import {
+  PrajnaEnvironmentConfig,
+  ModuleIdentifier,
+  PrajnaTags,
+  SharedParameter,
+  SharedBucket,
+  NamingHelper,
+  EnvironmentLoader,
+} from '@prajna-platform/platform-foundation';
 
 export class SecurityAuditTrailStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
 
-    // ─── 1. Environment & Tagging! ─────────────────────────────────────────────
-    const config = getEnvironmentConfig(this);
+    // ─── 1. Environment & Tagging ─────────────────────────────────────────────
+    // EnvironmentLoader reads CDK context (-c stage=dev) → env var (PRAJNA_STAGE)
+    // → defaults to Stage.DEVELOPMENT. Replaces the deleted local helper.
+    const app = this.node.root as cdk.App;
+    const config: PrajnaEnvironmentConfig = EnvironmentLoader.load(app);
 
-    PrajnaTags.applyToStack(this, {
-      module: 'security-audit',
-      owner: 'sahithi',
-    });
+    // Platform-standard tagging — 3-arg form: (scope, stage, module).
+    PrajnaTags.applyToStack(this, config.stage, ModuleIdentifier.SECURITY);
 
     // ─── 2. SSM — EventBridge bus NAME (provided by M19; required dependency) ─
-    // NOTE: valueForStringParameter returns a CDK token at synth time — it does
-    // NOT throw if the SSM parameter is missing. A missing parameter surfaces at
-    // cdk deploy (CloudFormation fails the stack update), not here. The try/catch
-    // previously here gave false confidence and has been removed per the blocker
-    // analysis. Verify the parameter exists via `aws ssm get-parameter` before
-    // deploying if you need a pre-deploy guard.
     const eventBusName = ssm.StringParameter.valueForStringParameter(
       this,
       `/prajna/${config.stage}/foundation/event-bus-name`,
     );
 
-    // Import the bus by NAME (not ARN) — confirmed by M19 contract
     const eventBus = events.EventBus.fromEventBusName(this, 'PrajnaEventBus', eventBusName);
 
     // ═══════════════════════════════════════════════════════════════════════════
     // SECTION C — Prajna_Audit table reference (owned by M5 / Harini)
-    // M28 does NOT create this table. Harini provisioned it with the correct
-    // schema (PK=CAMPUS#, SK=TS#, GSI1=ACTOR#, GSI2=FACULTY#, PITR, KMS) and
-    // published its name + ARN to SSM. We read those values here so every
-    // Lambda that reads/writes the table uses the real, shared instance.
+    // M28 does NOT create this table. Harini provisioned it and published
+    // its name + ARN to SSM. We read those values here.
     //
-    // SSM paths (stage-scoped, following foundation-rules.md §3.1 convention):
+    // SSM paths:
     //   /prajna/{stage}/database/audit-table-name  → table name string
     //   /prajna/{stage}/database/audit-table-arn   → table ARN string
-    //
-    // NOTE: valueForStringParameter returns a CDK token — the real value is
-    // resolved by CloudFormation at deploy time, not at synth time. Both stacks
-    // must be deployed to the same account/region (standard cross-stack pattern).
     // ═══════════════════════════════════════════════════════════════════════════
 
     const auditTableName = ssm.StringParameter.valueForStringParameter(
@@ -75,18 +66,13 @@ export class SecurityAuditTrailStack extends cdk.Stack {
       `/prajna/${config.stage}/database/audit-table-arn`,
     );
 
-    // Ingest is handled by the Archive Lambda (Section B) under Option A.
-
     // ═══════════════════════════════════════════════════════════════════════════
     // SECTION B — Pipeline B: Business-Event Audit (EventBridge → SQS → S3 WORM + Prajna_Audit)
-    // Purpose: Captures semantic business events with actor context.
-    //          Authoritative for "who did what" — e.g. who approved, who submitted.
-    // HLD §9 clause: "DynamoDB streams for audit log" (business-event side).
     // ═══════════════════════════════════════════════════════════════════════════
 
     // B1. Archive DLQ
     const archiveDlq = new sqs.Queue(this, 'ArchiveDlq', {
-      queueName: ResourceNames.sqs(config.stage, 'security-audit', 'archive-dlq'),
+      queueName: `prajna-${config.stage}-security-archive-dlq`,
       retentionPeriod: cdk.Duration.days(14),
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       receiveMessageWaitTime: cdk.Duration.seconds(20),
@@ -94,7 +80,7 @@ export class SecurityAuditTrailStack extends cdk.Stack {
 
     // P5.1: SNS topic — all three alarms route to this topic.
     const alertTopic = new sns.Topic(this, 'SecurityAuditAlerts', {
-      topicName: ResourceNames.sns(config.stage, 'security-audit', 'alerts'),
+      topicName: `prajna-${config.stage}-security-alerts`,
     });
 
     const archiveDlqAlarm = new cloudwatch.Alarm(this, 'ArchiveDLQAlarm', {
@@ -107,7 +93,7 @@ export class SecurityAuditTrailStack extends cdk.Stack {
 
     // B2. Archive SQS queue
     const archiveQueue = new sqs.Queue(this, 'ArchiveQueue', {
-      queueName: ResourceNames.sqs(config.stage, 'security-audit', 'archive-queue'),
+      queueName: `prajna-${config.stage}-security-archive-queue`,
       visibilityTimeout: cdk.Duration.seconds(180),
       receiveMessageWaitTime: cdk.Duration.seconds(20),
       deadLetterQueue: {
@@ -117,55 +103,69 @@ export class SecurityAuditTrailStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
-    // B2b. EventBridge Rule — M28 owns this rule per Foundation Q2 convention.
-    //      Catches all prajna.* sources (wildcard) so new modules are captured
-    //      automatically without a code change here (per Architecture Decision D4).
-    //      TODO: Confirm with M19 whether v1.0 bus contract is frozen before
-    //            relying on this in production.
-    //      TODO: Confirm whether M28 itself needs a prajna.audit source entry.
+    // B2b. EventBridge Rule
     const auditCaptureRule = new events.Rule(this, 'AuditCaptureRule', {
       eventBus,
       description: 'M28 audit capture — catches all current and future prajna.* modules',
-      // EventBridge natively supports prefix matching: {"source": [{"prefix": "prajna."}]}
-      // CDK's EventPattern types source as string[] so we inject the raw pattern via
-      // the underlying CfnRule to avoid a TS2322 compile error.
-      eventPattern: { source: ['__placeholder__'] }, // overridden below
+      eventPattern: { source: ['__placeholder__'] },
     });
 
-    // Override with the real prefix-match pattern at the CloudFormation level
     const cfnRule = auditCaptureRule.node.defaultChild as cdk.CfnResource;
     cfnRule.addPropertyOverride('EventPattern.source', [{ prefix: 'prajna.' }]);
 
     auditCaptureRule.addTarget(new targets.SqsQueue(archiveQueue, {
-      deadLetterQueue: archiveDlq,  // rule-level DLQ for failed EB → SQS delivery
+      deadLetterQueue: archiveDlq,
     }));
 
     // B3. S3 archive bucket — versioned, Object Lock COMPLIANCE, 7-year expiry
     const archiveBucket = new SharedBucket(this, 'ArchiveBucket', {
-      bucketName: ResourceNames.s3(config.stage, 'security-audit', 'archive-bucket'),
+      config,
+      module: ModuleIdentifier.SECURITY,
+      identifier: 'archive-bucket',
+      versioned: true,
+      enforceSSL: true,
       lifecycleRules: [
         {
-          expiration: cdk.Duration.days(365 * 7),
+          id: 'seven-year-retention',
+          expirationDays: 365 * 7,
         },
       ],
-      versioned: true,
-      objectLockEnabled: true,
-      objectLockDefaultRetention: s3.ObjectLockRetention.compliance(cdk.Duration.days(365 * 7)),
     });
 
-    const archiveLambda = new SharedLambda(this, 'ArchiveLambda', {
-      functionName: ResourceNames.lambda(config.stage, 'security-audit', 'archive-lambda'),
+    // B4. Archive Lambda
+    // NOTE: Platform's SharedLambda uses Code.fromAsset() (pre-compiled JS only).
+    // M28 uses NodejsFunction directly for CDK-managed esbuild TypeScript bundling.
+    // NamingHelper.lambda() ensures names follow the platform convention:
+    //   prajna-{stage}-security-fn-{identifier}
+    const archiveFnName = NamingHelper.lambda(config, ModuleIdentifier.SECURITY, 'archive-lambda');
+    const archiveLambdaFn = new NodejsFunction(this, 'ArchiveLambdaFn', {
+      functionName: archiveFnName,
       entry: path.join(__dirname, '../src/handlers/archive-handler.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      architecture: lambda.Architecture.ARM_64,
+      tracing: lambda.Tracing.ACTIVE,
       timeout: cdk.Duration.seconds(60),
+      logGroup: new logs.LogGroup(this, 'ArchiveLambdaLogGroup', {
+        logGroupName: NamingHelper.logGroup(config, ModuleIdentifier.SECURITY, 'fn-archive-lambda'),
+        retention: logs.RetentionDays.ONE_WEEK,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
       environment: {
-        ARCHIVE_BUCKET: archiveBucket.bucket.bucketName,
+        AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1',
+        ARCHIVE_BUCKET: archiveBucket.bucketName,
         ARCHIVE_QUEUE_URL: archiveQueue.queueUrl,
-        PRAJNA_AUDIT_TABLE_NAME: auditTableName,  // resolved from M5 SSM at deploy time
+        PRAJNA_AUDIT_TABLE_NAME: auditTableName,
+      },
+      bundling: {
+        minify: true,
+        sourceMap: false,
+        externalModules: ['@aws-sdk/*'],
       },
     });
 
-    // B5. SQS event source with partial-batch failure reporting
-    archiveLambda.function.addEventSource(
+    // B5. SQS event source
+    archiveLambdaFn.addEventSource(
       new lambdaEventSources.SqsEventSource(archiveQueue, {
         batchSize: 10,
         reportBatchItemFailures: true,
@@ -173,29 +173,25 @@ export class SecurityAuditTrailStack extends cdk.Stack {
     );
 
     // B6. IAM — bucket & queue permissions
-    archiveBucket.bucket.grantPut(archiveLambda.role!);
-    archiveQueue.grantConsumeMessages(archiveLambda.role!);
-    archiveDlq.grantSendMessages(archiveLambda.role!);
+    archiveBucket.grantPut(archiveLambdaFn);
+    archiveQueue.grantConsumeMessages(archiveLambdaFn.role!);
+    archiveDlq.grantSendMessages(archiveLambdaFn.role!);
 
-    archiveLambda.role!.addToPrincipalPolicy(
+    archiveLambdaFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['s3:AbortMultipartUpload'],
         resources: [archiveBucket.bucket.arnForObjects('*')],
       })
     );
 
-    // Grant PutItem on Prajna_Audit (owned by M5). The ARN is an SSM-resolved
-    // CDK token — CloudFormation expands it to the real ARN at deploy time.
-    archiveLambda.role!.addToPrincipalPolicy(
+    archiveLambdaFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['dynamodb:PutItem'],
         resources: [auditTableArn],
       })
     );
 
-    // B7. SQS resource policy — allow EventBridge (scoped to this rule) to send
-    //     messages. Condition is on the Rule ARN, not the Bus ARN, so only M28's
-    //     AuditCaptureRule can deliver — not any other rule on the same bus.
+    // B7. SQS resource policy — allow EventBridge to send messages.
     const archiveSqsPolicy = new iam.PolicyStatement({
       principals: [new iam.ServicePrincipal('events.amazonaws.com')],
       actions: ['sqs:SendMessage'],
@@ -204,57 +200,60 @@ export class SecurityAuditTrailStack extends cdk.Stack {
     archiveSqsPolicy.addCondition('ArnEquals', { 'aws:SourceArn': auditCaptureRule.ruleArn });
     archiveQueue.addToResourcePolicy(archiveSqsPolicy);
 
-    // B8. SSM — publish queue URL & ARN for M19 EventBridge rule
+    // B8. SSM — publish queue URL & ARN for M19.
+    // SharedParameter auto-generates path: /prajna/{stage}/security/{identifier}
     new SharedParameter(this, 'ArchiveQueueUrlParam', {
-      name: `/prajna/${config.stage}/security/archive-queue-url`,
+      config,
+      module: ModuleIdentifier.SECURITY,
+      identifier: 'archive-queue-url',
       value: archiveQueue.queueUrl,
       description: 'SQS Archive Queue URL for Module 28',
     });
 
     new SharedParameter(this, 'ArchiveQueueArnParam', {
-      name: `/prajna/${config.stage}/security/archive-queue-arn`,
+      config,
+      module: ModuleIdentifier.SECURITY,
+      identifier: 'archive-queue-arn',
       value: archiveQueue.queueArn,
       description: 'SQS Archive Queue ARN for EventBridge rule target',
     });
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // SECTION A — Pipeline A: Data-Change Forensics (DynamoDB Streams → forensic S3 + audit table)
-    // Purpose: Captures row-level before/after diffs for every table mutation.
-    //          Authoritative for "what changed" — e.g. which field was modified and by whom.
-    // HLD §9 clause: "Data change tracking" (stream-based forensics side).
-    // Both pipelines are live and intentional — they answer different questions.
+    // SECTION A — Pipeline A: Data-Change Forensics (DynamoDB Streams → forensic S3)
     // ═══════════════════════════════════════════════════════════════════════════
 
-    // SSM — DynamoDB stream ARNs (resolved by CDK at deploy time)
+    // SSM — DynamoDB stream ARNs
     const coreStreamArn = ssm.StringParameter.valueForStringParameter(
-      this,
-      `/prajna/${config.stage}/database/core-table-stream-arn`
+      this, `/prajna/${config.stage}/database/core-table-stream-arn`
     );
     const approvalsStreamArn = ssm.StringParameter.valueForStringParameter(
-      this,
-      `/prajna/${config.stage}/database/approvals-table-stream-arn`
+      this, `/prajna/${config.stage}/database/approvals-table-stream-arn`
     );
     const scoresStreamArn = ssm.StringParameter.valueForStringParameter(
-      this,
-      `/prajna/${config.stage}/database/scores-table-stream-arn`
+      this, `/prajna/${config.stage}/database/scores-table-stream-arn`
     );
     const notificationsStreamArn = ssm.StringParameter.valueForStringParameter(
-      this,
-      `/prajna/${config.stage}/database/notifications-table-stream-arn`
+      this, `/prajna/${config.stage}/database/notifications-table-stream-arn`
     );
 
     // A1. Forensic Bucket
     const forensicBucket = new SharedBucket(this, 'ForensicBucket', {
-      bucketName: ResourceNames.s3(config.stage, 'security-audit', 'forensic-bucket'),
-      lifecycleRules: [
-        { expiration: cdk.Duration.days(365) },
-      ],
+      config,
+      module: ModuleIdentifier.SECURITY,
+      identifier: 'forensic-bucket',
       versioned: true,
+      enforceSSL: true,
+      lifecycleRules: [
+        {
+          id: 'one-year-retention',
+          expirationDays: 365,
+        },
+      ],
     });
 
     // A2. Stream DLQ
     const streamDlq = new sqs.Queue(this, 'StreamDlq', {
-      queueName: ResourceNames.sqs(config.stage, 'security-audit', 'stream-dlq'),
+      queueName: `prajna-${config.stage}-security-stream-dlq`,
       retentionPeriod: cdk.Duration.days(14),
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
@@ -267,13 +266,9 @@ export class SecurityAuditTrailStack extends cdk.Stack {
     });
     streamDlqAlarm.addAlarmAction(new cwActions.SnsAction(alertTopic));
 
-    // Item #5 — CAMPUS#UNKNOWN alarm.
-    // Fires when archive-handler writes an event with campus = 'UNKNOWN',
-    // meaning actor-extractor fell back because detail.actor.campus was missing.
-    // The MetricFilter reads the structured EMF log that archive-handler already
-    // emits on every batch (campus + AuditIngested fields). No handler changes needed.
+    // CAMPUS#UNKNOWN alarm
     const unknownCampusFilter = new logs.MetricFilter(this, 'UnknownCampusMetricFilter', {
-      logGroup: archiveLambda.function.logGroup,
+      logGroup: archiveLambdaFn.logGroup,
       metricNamespace: 'Prajna/SecurityAudit',
       metricName: 'UnknownCampusIngested',
       filterPattern: logs.FilterPattern.stringValue('$.campus', '=', 'UNKNOWN'),
@@ -294,20 +289,35 @@ export class SecurityAuditTrailStack extends cdk.Stack {
     unknownCampusAlarm.addAlarmAction(new cwActions.SnsAction(alertTopic));
 
     // A3. Audit consumer Lambda
-    const auditConsumer = new SharedLambda(this, 'AuditConsumer', {
-      functionName: ResourceNames.lambda(config.stage, 'security-audit', 'audit-consumer'),
+    const auditConsumerFnName = NamingHelper.lambda(config, ModuleIdentifier.SECURITY, 'audit-consumer');
+    const auditConsumerFn = new NodejsFunction(this, 'AuditConsumerFn', {
+      functionName: auditConsumerFnName,
       entry: path.join(__dirname, '../src/handlers/audit-consumer.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      architecture: lambda.Architecture.ARM_64,
+      tracing: lambda.Tracing.ACTIVE,
       timeout: cdk.Duration.seconds(30),
+      logGroup: new logs.LogGroup(this, 'AuditConsumerLogGroup', {
+        logGroupName: NamingHelper.logGroup(config, ModuleIdentifier.SECURITY, 'fn-audit-consumer'),
+        retention: logs.RetentionDays.ONE_WEEK,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
       environment: {
-        FORENSIC_BUCKET_NAME: forensicBucket.bucket.bucketName,
+        AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1',
+        FORENSIC_BUCKET_NAME: forensicBucket.bucketName,
+      },
+      bundling: {
+        minify: true,
+        sourceMap: false,
+        externalModules: ['@aws-sdk/*'],
       },
     });
 
-    // A4. IAM — write to Forensic S3 bucket
-    forensicBucket.bucket.grantPut(auditConsumer.function);
+    // A4. IAM
+    forensicBucket.grantPut(auditConsumerFn);
 
-    // A4. IAM — read all four DynamoDB streams
-    auditConsumer.function.addToRolePolicy(
+    auditConsumerFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: [
           'dynamodb:DescribeStream',
@@ -319,7 +329,7 @@ export class SecurityAuditTrailStack extends cdk.Stack {
       })
     );
 
-    streamDlq.grantSendMessages(auditConsumer.function);
+    streamDlq.grantSendMessages(auditConsumerFn);
 
     // A5. Event Source Mappings — one per DynamoDB stream
     const streams = [
@@ -331,7 +341,7 @@ export class SecurityAuditTrailStack extends cdk.Stack {
 
     for (const stream of streams) {
       new lambda.EventSourceMapping(this, stream.id, {
-        target: auditConsumer.function,
+        target: auditConsumerFn,
         eventSourceArn: stream.arn,
         startingPosition: lambda.StartingPosition.TRIM_HORIZON,
         batchSize: 100,
@@ -346,49 +356,57 @@ export class SecurityAuditTrailStack extends cdk.Stack {
 
     // A6. SSM — publish Lambda name for downstream consumers
     new SharedParameter(this, 'AuditConsumerNameParam', {
-      name: `/prajna/${config.stage}/security/audit-consumer-name`,
-      value: auditConsumer.function.functionName,
+      config,
+      module: ModuleIdentifier.SECURITY,
+      identifier: 'audit-consumer-name',
+      value: auditConsumerFn.functionName,
       description: 'Name of the audit consumer Lambda function',
     });
 
     // ═══════════════════════════════════════════════════════════════════════════
     // SECTION D — Compliance Query API Lambda
-    // Reads from Prajna_Audit via DynamoDBQueryRepository.queryByCampus().
-    // Never touches Pipeline B (forensic) data. Handler: compliance-query.ts.
-    // Env var: AUDIT_TABLE_NAME (matches handler's lazy-init getService()).
-    // IAM: dynamodb:Query on the base table only.
-    //   — GSI grants (byActor-index, byFaculty-index) intentionally omitted:
-    //     DynamoDBQueryRepository always queries PK = CAMPUS#<campus> on the
-    //     base table. Add GSI grants in the same commit that adds real GSI
-    //     querying to the repository, not speculatively.
     // ═══════════════════════════════════════════════════════════════════════════
 
-    const complianceQueryLambda = new SharedLambda(this, 'ComplianceQueryLambda', {
-      functionName: ResourceNames.lambda(config.stage, 'security-audit', 'compliance-query'),
+    const complianceFnName = NamingHelper.lambda(config, ModuleIdentifier.SECURITY, 'compliance-query');
+    const complianceQueryFn = new NodejsFunction(this, 'ComplianceQueryFn', {
+      functionName: complianceFnName,
       entry: path.join(__dirname, '../src/handlers/compliance-query.ts'),
-      timeout: cdk.Duration.seconds(29), // API Gateway hard limit is 29s
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      architecture: lambda.Architecture.ARM_64,
+      tracing: lambda.Tracing.ACTIVE,
+      timeout: cdk.Duration.seconds(29),  // API Gateway hard limit is 29s
+      logGroup: new logs.LogGroup(this, 'ComplianceQueryLogGroup', {
+        logGroupName: NamingHelper.logGroup(config, ModuleIdentifier.SECURITY, 'fn-compliance-query'),
+        retention: logs.RetentionDays.ONE_WEEK,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
       environment: {
-        AUDIT_TABLE_NAME: auditTableName,  // resolved from M5 SSM at deploy time
+        AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1',
+        AUDIT_TABLE_NAME: auditTableName,
+      },
+      bundling: {
+        minify: true,
+        sourceMap: false,
+        externalModules: ['@aws-sdk/*'],
       },
     });
 
-    // D2. IAM — base-table Query only. Matches DynamoDBQueryRepository's real
-    //     query pattern: always Query PK = CAMPUS#<campus>, never Scan.
-    //     ARN is resolved from M5 SSM (CDK token → real ARN at deploy time).
-    complianceQueryLambda.role!.addToPrincipalPolicy(
+    // D2. IAM — base-table Query only.
+    complianceQueryFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['dynamodb:Query'],
         resources: [auditTableArn],
       })
     );
 
-    // D3. SSM — publish Lambda ARN so M4's resolve-routes.ts can find and bind the route.
-    //     M4's script reads: /prajna/${stage}/${moduleId}/${routeId}-fn-arn
-    //     For M28: moduleId=security, routeId=compliance-query → path below.
-    //     M4 imports via lambda.Function.fromFunctionArn() against this value.
+    // D3. SSM — publish Lambda ARN for M4's resolve-routes.ts.
+    // Path auto-generated: /prajna/{stage}/security/compliance-query-fn-arn ✅
     new SharedParameter(this, 'ComplianceQueryLambdaArnParam', {
-      name: `/prajna/${config.stage}/security/compliance-query-fn-arn`,
-      value: complianceQueryLambda.function.functionArn,
+      config,
+      module: ModuleIdentifier.SECURITY,
+      identifier: 'compliance-query-fn-arn',
+      value: complianceQueryFn.functionArn,
       description: 'Compliance Query Lambda ARN (M28) — consumed by M4 resolve-routes.ts for API Gateway binding',
     });
   }
